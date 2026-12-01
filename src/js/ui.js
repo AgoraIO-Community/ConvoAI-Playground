@@ -11,7 +11,9 @@ window.UI = class UI {
         this.mllmParams = {};
         this.asrParams = {};
         this.ttsParams = {};
+        this.avatarParams = {};
         this.mcpServers = {};
+        this.mllmMcpServers = {};
         this.lastAgentListCursor = null;
         this.agentListPageHistory = []; // History of accumulated results for back navigation
         this.agentListCurrentPageIndex = -1; // Current position in history (-1 = first page)
@@ -35,10 +37,13 @@ window.UI = class UI {
         this.setupMessageUIState();
         this.checkCredentials();
         this.populateMicrosoftLangList();
+        this.populateMinimaxVoiceSelect();
         this.setupDrawerListeners();
         // Initialize TTS vendor blocks visibility
         this.handleTtsVendorChange();
-        this.syncRestoredFormDependents();
+        const ttsVendorEl = document.getElementById('ttsVendor');
+        if (ttsVendorEl) this._lastTtsVendor = ttsVendorEl.value || 'microsoft';
+        // Dependent UI (checkbox panels) runs via FormSettingsPersistence.syncDependentUI() at end of DOMContentLoaded
         // Update base URL indicator
         this.updateBaseUrlIndicator();
 
@@ -58,26 +63,70 @@ window.UI = class UI {
         this.initializeCameraPreviewManager();
     }
 
-    /** After restoring saved fields, refresh dependent UI (panels, vendors, tokens). */
+    /** Non-event side effects after saved settings (tokens, avatar layout). Called from syncDependentUI(). */
     syncRestoredFormDependents() {
-        if (typeof window.syncOptionalAgentSettingsPanels === "function") {
-            window.syncOptionalAgentSettingsPanels();
-        }
         this.handleGeofenceAreaChange();
         this.handleGeofenceExcludeChange();
-        document.getElementById("avatarVendor")?.dispatchEvent(new Event("change", { bubbles: true }));
-        document.getElementById("mllmVendor")?.dispatchEvent(new Event("change", { bubbles: true }));
-        document.getElementById("pipelineId")?.dispatchEvent(new Event("input", { bubbles: true }));
-        document.getElementById("rtcEncryptionMode")?.dispatchEvent(new Event("change", { bubbles: true }));
+        this.handleTtsVendorChange();
+        const ttsVendorEl = document.getElementById('ttsVendor');
+        if (ttsVendorEl) this._lastTtsVendor = ttsVendorEl.value || 'microsoft';
+        this.syncMinimaxVoiceSelect();
         if (
             window.subtitleManager &&
             typeof window.subtitleManager.updateLiveSubtitleMainControlsVisibility === "function"
         ) {
             window.subtitleManager.updateLiveSubtitleMainControlsVisibility();
         }
+        this.applyEnableAvatarUiIfChecked();
         this.trySyncAvatarFieldsFromClient();
         this.autoGenerateAgentAndClientTokensIfPossible();
         this.autoConfigureAvatarIfPossible();
+        this.updateBaseUrlIndicator();
+        this.updateMessageUIState();
+    }
+
+    /** Avatar enable UI without the Agora token modal (used on restore and after change handler). */
+    applyEnableAvatarUiIfChecked() {
+        const enableAvatar = document.getElementById("enableAvatar");
+        if (!enableAvatar || !enableAvatar.checked) return;
+
+        const avatarImage = document.getElementById("avatarImage");
+        const avatarVideo = document.getElementById("avatarVideo");
+        const avatarPlaceholder = document.getElementById("avatarPlaceholder");
+        const clientRtcUid = document.getElementById("clientRtcUid");
+        const remoteRtcUids = document.getElementById("remoteRtcUids");
+
+        if (avatarImage) avatarImage.style.display = "none";
+        if (avatarVideo) avatarVideo.style.display = "none";
+        if (avatarPlaceholder) {
+            avatarPlaceholder.style.display = "flex";
+            avatarPlaceholder.innerHTML = `
+          <svg width="120" height="120" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="60" cy="60" r="50" fill="none" stroke="#00ffff" stroke-width="2" opacity="0.3"/>
+            <g transform="translate(60, 45)">
+              <circle cx="0" cy="0" r="8" fill="none" stroke="#00ffff" stroke-width="1.5"/>
+              <circle cx="-12" cy="-8" r="4" fill="none" stroke="#00ffff" stroke-width="1.5"/>
+              <circle cx="12" cy="-8" r="4" fill="none" stroke="#00ffff" stroke-width="1.5"/>
+              <circle cx="-8" cy="12" r="4" fill="none" stroke="#00ffff" stroke-width="1.5"/>
+              <circle cx="8" cy="12" r="4" fill="none" stroke="#00ffff" stroke-width="1.5"/>
+              <line x1="-12" y1="-8" x2="0" y2="0" stroke="#00ffff" stroke-width="1" opacity="0.7"/>
+              <line x1="12" y1="-8" x2="0" y2="0" stroke="#00ffff" stroke-width="1" opacity="0.7"/>
+              <line x1="-8" y1="12" x2="0" y2="0" stroke="#00ffff" stroke-width="1" opacity="0.7"/>
+              <line x1="8" y1="12" x2="0" y2="0" stroke="#00ffff" stroke-width="1" opacity="0.7"/>
+            </g>
+            <text x="60" y="85" text-anchor="middle" fill="#00ffff" font-family="Arial, sans-serif" font-size="12" font-weight="bold">AI AVATAR</text>
+          </svg>
+        `;
+        }
+
+        if (clientRtcUid && !clientRtcUid.value.trim()) {
+            clientRtcUid.value = "1001";
+        }
+        document.getElementById("clientUidNote")?.classList.remove("hidden");
+        if (remoteRtcUids && clientRtcUid) {
+            remoteRtcUids.value = clientRtcUid.value.trim() || "1001";
+        }
+        document.getElementById("avatarUidNote")?.classList.remove("hidden");
     }
 
     /** Match index.html AI Avatar enabled behavior without opening the token modal (e.g. after restore). */
@@ -118,10 +167,11 @@ window.UI = class UI {
     }
 
     setupEventListeners() {
-        // TTS Vendor change handler
+        // TTS Vendor change handler (confirm Gemini preview before applying)
         const ttsVendor = document.getElementById("ttsVendor");
         if (ttsVendor) {
-            ttsVendor.addEventListener("change", () => this.handleTtsVendorChange());
+            this._lastTtsVendor = ttsVendor.value || 'microsoft';
+            ttsVendor.addEventListener("change", () => this.handleTtsVendorSelectionChange());
         }
         
         // Microsoft language change handler
@@ -134,6 +184,11 @@ window.UI = class UI {
         const elevenLabsVoiceSelect = document.getElementById("elevenLabsVoiceSelect");
         if (elevenLabsVoiceSelect) {
             elevenLabsVoiceSelect.addEventListener("change", () => this.handleElevenLabsVoiceChange());
+        }
+
+        const minimaxVoiceSelect = document.getElementById("minimaxVoiceSelect");
+        if (minimaxVoiceSelect) {
+            minimaxVoiceSelect.addEventListener("change", () => this.handleMinimaxVoiceChange());
         }
         
         // Sarvam speaker change handler
@@ -178,21 +233,31 @@ window.UI = class UI {
         if (addTtsParamBtn) {
             addTtsParamBtn.addEventListener("click", () => this.addTtsParamField());
         }
+        const addAvatarParamBtn = document.getElementById("addAvatarParamBtn");
+        if (addAvatarParamBtn) {
+            addAvatarParamBtn.addEventListener("click", () => this.addAvatarParamField());
+        }
 
         // Enable Tools checkbox handler - use event delegation on document
         // This works even if elements are added later
         document.addEventListener("change", (e) => {
             if (e.target.id === "enableTools") {
                 this.handleEnableToolsChange();
+            } else if (e.target.id === "enableMllmTools") {
+                this.handleEnableMllmToolsChange();
             } else if (e.target.id === "fillerWordsEnable") {
                 this.handleFillerWordsEnableChange();
+            } else if (e.target.id === "fillerWordsContentMode") {
+                this.handleFillerWordsContentModeChange();
             }
         });
         
         
         document.addEventListener("click", (e) => {
             if (e.target.id === "addMcpServerBtn") {
-                this.addMcpServerField();
+                this.addMcpServerField("llm");
+            } else if (e.target.id === "addMllmMcpServerBtn") {
+                this.addMcpServerField("mllm");
             }
         });
 
@@ -273,6 +338,10 @@ window.UI = class UI {
         if (toggleAgentListFilters) {
             toggleAgentListFilters.addEventListener("click", () => this.toggleAgentListFilters());
         }
+        const toggleConversationTurnsOptions = document.getElementById("toggleConversationTurnsOptions");
+        if (toggleConversationTurnsOptions) {
+            toggleConversationTurnsOptions.addEventListener("click", () => this.toggleConversationTurnsOptions());
+        }
         const agentListNextPageBtn = document.getElementById("agentListNextPageBtn");
         if (agentListNextPageBtn) {
             agentListNextPageBtn.addEventListener("click", () => this.listAgentsNextPage());
@@ -285,6 +354,9 @@ window.UI = class UI {
         // Auto-populate to_time with current time when filters are shown
         const agentListFilterToTime = document.getElementById("agentListFilterToTime");
         if (agentListFilterToTime) {
+            agentListFilterToTime.addEventListener("input", () => {
+                agentListFilterToTime.dataset.userEdited = "true";
+            });
             // Set current time when the input is first shown
             this.setCurrentTimeForToTime();
         }
@@ -1006,7 +1078,8 @@ window.UI = class UI {
                 appCertificate,
                 channelName,
                 agoraRtcUid,
-                1 // PUBLISHER role
+                1, // PUBLISHER role
+                { includeConvoAI: true } // v2.14: ConvoAI service for REST + channel
             );
 
             document.getElementById("agoraRtcToken").value = token;
@@ -1049,7 +1122,8 @@ window.UI = class UI {
                     appCertificate,
                     channelName,
                     agentUid,
-                    1
+                    1,
+                    { includeConvoAI: true }
                 );
                 agentTokenInput.value = token;
                 this.tokenGeneratedAt.agent = Date.now();
@@ -1281,6 +1355,25 @@ window.UI = class UI {
 
     updateBaseUrlIndicator() {
         const indicator = document.getElementById("baseUrlIndicator");
+        if (!indicator || !this.agoraAPI) return;
+
+        const previewFeature = typeof this.agoraAPI._activePreviewFeature === 'function'
+            ? this.agoraAPI._activePreviewFeature()
+            : null;
+        if (previewFeature === 'gemini-live') {
+            indicator.textContent = 'Preview: gemini-live';
+            indicator.classList.remove('hidden');
+            indicator.classList.add('text-amber-300');
+            return;
+        }
+        if (previewFeature === 'live-models') {
+            indicator.textContent = 'Preview: live-models';
+            indicator.classList.remove('hidden');
+            indicator.classList.add('text-amber-300');
+            return;
+        }
+
+        indicator.classList.remove('text-amber-300');
         const currentUrl = this.agoraAPI.getBaseUrl();
         const defaultUrl = 'https://api.agora.io/api/conversational-ai-agent/v2';
         
@@ -1456,6 +1549,76 @@ window.UI = class UI {
         }
     }
 
+    handleTtsVendorSelectionChange() {
+        const ttsVendorElement = document.getElementById("ttsVendor");
+        if (!ttsVendorElement) return;
+
+        const nextVendor = ttsVendorElement.value;
+        const prevVendor = this._lastTtsVendor || 'microsoft';
+
+        if (nextVendor === 'gemini' && prevVendor !== 'gemini') {
+            // Revert until the in-app modal confirms; keep dropdown on gemini for the prompt UX
+            this.openGeminiTtsPreviewModal({
+                onConfirm: () => {
+                    this._lastTtsVendor = 'gemini';
+                    this.handleTtsVendorChange();
+                    this.updateBaseUrlIndicator();
+                },
+                onCancel: () => {
+                    ttsVendorElement.value = prevVendor;
+                    this._lastTtsVendor = prevVendor;
+                    this.handleTtsVendorChange();
+                    this.updateBaseUrlIndicator();
+                }
+            });
+            return;
+        }
+
+        // Leaving Gemini TTS clears sticky preview unless GPT-Live still needs it
+        if (prevVendor === 'gemini' && nextVendor !== 'gemini' && this.agoraAPI) {
+            if (this.agoraAPI.previewFeatureSticky === 'gemini-live') {
+                this.agoraAPI.setPreviewFeature(null);
+            }
+        }
+
+        this._lastTtsVendor = nextVendor;
+        this.handleTtsVendorChange();
+        this.updateBaseUrlIndicator();
+    }
+
+    openGeminiTtsPreviewModal({ onConfirm, onCancel } = {}) {
+        const modal = document.getElementById('geminiTtsPreviewModal');
+        const confirmBtn = document.getElementById('confirmGeminiTtsPreview');
+        const cancelBtn = document.getElementById('cancelGeminiTtsPreview');
+        if (!modal || !confirmBtn || !cancelBtn) {
+            if (typeof onConfirm === 'function') onConfirm();
+            return;
+        }
+
+        const close = () => {
+            modal.classList.add('hidden');
+            confirmBtn.removeEventListener('click', handleConfirm);
+            cancelBtn.removeEventListener('click', handleCancel);
+            modal.removeEventListener('click', handleBackdrop);
+        };
+        const handleConfirm = () => {
+            close();
+            if (typeof onConfirm === 'function') onConfirm();
+        };
+        const handleCancel = () => {
+            close();
+            if (typeof onCancel === 'function') onCancel();
+        };
+        const handleBackdrop = (e) => {
+            if (e.target === modal) handleCancel();
+        };
+
+        confirmBtn.addEventListener('click', handleConfirm);
+        cancelBtn.addEventListener('click', handleCancel);
+        modal.addEventListener('click', handleBackdrop);
+        modal.classList.remove('hidden');
+    }
+
     handleTtsVendorChange() {
         const ttsVendorElement = document.getElementById("ttsVendor");
         if (!ttsVendorElement) return;
@@ -1521,7 +1684,7 @@ window.UI = class UI {
             "minimaxTtsKeyBlock",
             "minimaxGroupIdBlock",
             "minimaxModelBlock",
-            "minimaxVoiceIdBlock",
+            "minimaxVoiceBlock",
             "minimaxSampleRateBlock",
             "minimaxUrlBlock"
         ];
@@ -1574,6 +1737,58 @@ window.UI = class UI {
             "murfRateBlock",
             "murfPitchBlock",
             "murfSampleRateBlock"
+        ];
+        const gradiumBlocks = [
+            "gradiumTtsKeyBlock",
+            "gradiumUrlBlock",
+            "gradiumModelNameBlock",
+            "gradiumVoiceIdBlock",
+            "gradiumSampleRateBlock"
+        ];
+        const mistralBlocks = [
+            "mistralTtsKeyBlock",
+            "mistralModelBlock",
+            "mistralVoiceBlock"
+        ];
+        const typecastBlocks = [
+            "typecastTtsKeyBlock",
+            "typecastVoiceIdBlock",
+            "typecastModelBlock"
+        ];
+        const geminiTtsBlocks = [
+            "geminiTtsPreviewBanner",
+            "geminiTtsKeyBlock",
+            "geminiTtsModelBlock",
+            "geminiTtsVoiceBlock",
+            "geminiTtsStyleBlock"
+        ];
+        const xaiTtsBlocks = [
+            "xaiTtsKeyBlock",
+            "xaiTtsVoiceBlock",
+            "xaiTtsLanguageBlock",
+            "xaiTtsSampleRateBlock"
+        ];
+        const smallestaiTtsBlocks = [
+            "smallestaiTtsKeyBlock",
+            "smallestaiTtsUrlBlock",
+            "smallestaiTtsModelBlock",
+            "smallestaiTtsVoiceBlock",
+            "smallestaiTtsSampleRateBlock",
+            "smallestaiTtsSpeedBlock",
+            "smallestaiTtsLanguageBlock",
+            "smallestaiTtsNumberLanguageBlock",
+            "smallestaiTtsMathBlock"
+        ];
+        const genericHttpBlocks = [
+            "genericHttpUrlBlock",
+            "genericHttpTtsKeyBlock",
+            "genericHttpHeadersBlock",
+            "genericHttpModelBlock",
+            "genericHttpVoiceBlock",
+            "genericHttpSpeedBlock",
+            "genericHttpSampleRateBlock",
+            "genericHttpResponseFormatBlock",
+            "genericHttpInstructionBlock"
         ];
 
         msBlocks.forEach(block => {
@@ -1681,6 +1896,55 @@ window.UI = class UI {
             }
         });
 
+        gradiumBlocks.forEach(block => {
+            const element = document.getElementById(block);
+            if (element) {
+                element.classList.toggle("hidden", vendor !== "gradium");
+            }
+        });
+
+        mistralBlocks.forEach(block => {
+            const element = document.getElementById(block);
+            if (element) {
+                element.classList.toggle("hidden", vendor !== "mistral");
+            }
+        });
+
+        typecastBlocks.forEach(block => {
+            const element = document.getElementById(block);
+            if (element) {
+                element.classList.toggle("hidden", vendor !== "typecast");
+            }
+        });
+
+        geminiTtsBlocks.forEach(block => {
+            const element = document.getElementById(block);
+            if (element) {
+                element.classList.toggle("hidden", vendor !== "gemini");
+            }
+        });
+
+        xaiTtsBlocks.forEach(block => {
+            const element = document.getElementById(block);
+            if (element) {
+                element.classList.toggle("hidden", vendor !== "xai");
+            }
+        });
+
+        smallestaiTtsBlocks.forEach(block => {
+            const element = document.getElementById(block);
+            if (element) {
+                element.classList.toggle("hidden", vendor !== "smallestai");
+            }
+        });
+
+        genericHttpBlocks.forEach(block => {
+            const element = document.getElementById(block);
+            if (element) {
+                element.classList.toggle("hidden", vendor !== "generic_http");
+            }
+        });
+
         // Handle Microsoft language population when vendor changes to Microsoft
         if (vendor === "microsoft") {
             this.populateMicrosoftLangList();
@@ -1697,6 +1961,11 @@ window.UI = class UI {
             enableAvatar.checked = false;
             enableAvatar.dispatchEvent(new Event('change'));
         }
+
+        // Re-apply managed TTS preset field visibility after vendor blocks are shown
+        if (typeof window.applyAllPresetState === 'function') {
+            window.applyAllPresetState();
+        }
     }
 
     handleElevenLabsVoiceChange() {
@@ -1710,6 +1979,90 @@ window.UI = class UI {
         
         const voiceSel = elevenLabsVoiceSelect.value;
         voiceIdBlk.classList.toggle("hidden", voiceSel !== "other");
+    }
+
+    populateMinimaxVoiceSelect() {
+        const voiceSelect = document.getElementById("minimaxVoiceSelect");
+        if (!voiceSelect) return;
+
+        if (!window.minimaxVoicesByLang) {
+            console.warn("MiniMax voices data not loaded");
+            return;
+        }
+
+        const currentVoice = voiceSelect.value;
+        voiceSelect.innerHTML = "";
+
+        Object.keys(window.minimaxVoicesByLang).forEach((language) => {
+            const group = document.createElement("optgroup");
+            group.label = language;
+            (window.minimaxVoicesByLang[language] || []).forEach((voice) => {
+                const opt = document.createElement("option");
+                opt.value = voice.voiceId;
+                opt.textContent = `${voice.label} (${voice.gender})`;
+                group.appendChild(opt);
+            });
+            voiceSelect.appendChild(group);
+        });
+
+        const otherOpt = document.createElement("option");
+        otherOpt.value = "other";
+        otherOpt.textContent = "Other (custom voice ID)";
+        voiceSelect.appendChild(otherOpt);
+
+        if (currentVoice) {
+            voiceSelect.value = currentVoice;
+        } else {
+            voiceSelect.value = "English_captivating_female1";
+        }
+
+        this.syncMinimaxVoiceSelect();
+    }
+
+    syncMinimaxVoiceSelect() {
+        const voiceSelect = document.getElementById("minimaxVoiceSelect");
+        const customInput = document.getElementById("minimaxVoiceId");
+        if (!voiceSelect) return;
+
+        const savedVoice = (customInput?.value || "").trim();
+        const selectVoice = voiceSelect.value;
+
+        if (selectVoice && selectVoice !== "other") {
+            this.handleMinimaxVoiceChange();
+            return;
+        }
+
+        if (!savedVoice) {
+            if (!selectVoice || selectVoice === "other") {
+                voiceSelect.value = "English_captivating_female1";
+            }
+            this.handleMinimaxVoiceChange();
+            return;
+        }
+
+        const catalogMatch = Array.from(voiceSelect.options).some(
+            (opt) => opt.value === savedVoice && opt.value !== "other"
+        );
+
+        if (catalogMatch) {
+            voiceSelect.value = savedVoice;
+        } else {
+            voiceSelect.value = "other";
+            if (customInput) customInput.value = savedVoice;
+        }
+
+        this.handleMinimaxVoiceChange();
+    }
+
+    handleMinimaxVoiceChange() {
+        const voiceSelect = document.getElementById("minimaxVoiceSelect");
+        const customBlock = document.getElementById("minimaxVoiceCustomBlock");
+
+        if (!voiceSelect || !customBlock) {
+            return;
+        }
+
+        customBlock.classList.toggle("hidden", voiceSelect.value !== "other");
     }
 
     handleSarvamSpeakerChange() {
@@ -2153,6 +2506,82 @@ window.UI = class UI {
         delete this.ttsParams[id];
     }
 
+    addAvatarParamField() {
+        const container = document.getElementById("avatar-param-container");
+        const paramId = "avatar-param-" + Object.keys(this.avatarParams).length;
+
+        const div = document.createElement("div");
+        div.classList.add("flex", "gap-2", "items-center");
+        div.id = paramId;
+
+        div.innerHTML = `
+            <select class="border p-2 w-1/5 rounded bg-gray-800 text-white">
+                <option value="string">String</option>
+                <option value="number">Number</option>
+                <option value="array">Array</option>
+                <option value="object">Object</option>
+            </select>
+            <input type="text" placeholder="Key" class="border p-2 w-1/4 rounded bg-gray-800 text-white">
+            <input type="text" placeholder="Value" class="border p-2 w-2/5 rounded bg-gray-800 text-white" id="${paramId}-value">
+            <button class="text-red-500">❌</button>
+        `;
+
+        const select = div.querySelector('select');
+        const keyInput = div.querySelector('input[placeholder="Key"]');
+        const valueInput = div.querySelector('input[placeholder="Value"]');
+        const removeBtn = div.querySelector('button');
+
+        select.addEventListener('change', () => this.updateAvatarParam(paramId, select, 'type'));
+        keyInput.addEventListener('input', () => this.updateAvatarParam(paramId, keyInput, 'key'));
+        valueInput.addEventListener('input', () => this.updateAvatarParam(paramId, valueInput, 'value'));
+        removeBtn.addEventListener('click', () => this.removeAvatarParam(paramId));
+
+        container.appendChild(div);
+        this.avatarParams[paramId] = { key: "", type: "string", value: "" };
+    }
+
+    updateAvatarParam(id, input, fieldType) {
+        if (fieldType === "key") this.avatarParams[id].key = input.value;
+
+        if (fieldType === "type") {
+            this.avatarParams[id].type = input.value;
+            let valueInput = document.getElementById(`${id}-value`);
+
+            if (input.value === "array") {
+                valueInput.placeholder = "Comma-separated values";
+            } else if (input.value === "object") {
+                valueInput.placeholder = "Enter JSON";
+                valueInput.value = "{}";
+            } else {
+                valueInput.placeholder = "Value";
+                valueInput.value = "";
+            }
+        }
+
+        if (fieldType === "value") {
+            let type = this.avatarParams[id].type;
+            if (type === "array") {
+                this.avatarParams[id].value = input.value.split(",").map(v => v.trim());
+            } else if (type === "number") {
+                this.avatarParams[id].value = Number(input.value);
+            } else if (type === "object") {
+                try {
+                    this.avatarParams[id].value = JSON.parse(input.value);
+                    input.style.borderColor = "green";
+                } catch (e) {
+                    input.style.borderColor = "red";
+                }
+            } else {
+                this.avatarParams[id].value = input.value;
+            }
+        }
+    }
+
+    removeAvatarParam(id) {
+        document.getElementById(id).remove();
+        delete this.avatarParams[id];
+    }
+
     handleEnableToolsChange() {
         const enableToolsCheckbox = document.getElementById("enableTools");
         const mcpServersConfig = document.getElementById("mcpServersConfig");
@@ -2171,6 +2600,23 @@ window.UI = class UI {
             mcpServersConfig.classList.add("hidden");
             mcpServersConfig.style.display = "none";
         }
+        const llmToolsConfig = document.getElementById("llmToolsConfig");
+        if (llmToolsConfig) {
+            llmToolsConfig.classList.toggle("hidden", !isChecked);
+        }
+    }
+
+    handleEnableMllmToolsChange() {
+        const enableMllmTools = document.getElementById("enableMllmTools");
+        const mllmMcpServersConfig = document.getElementById("mllmMcpServersConfig");
+        if (!enableMllmTools || !mllmMcpServersConfig) return;
+        const isChecked = enableMllmTools.checked;
+        mllmMcpServersConfig.classList.toggle("hidden", !isChecked);
+        mllmMcpServersConfig.style.display = isChecked ? "" : "none";
+        const mllmToolsConfig = document.getElementById("mllmToolsConfig");
+        if (mllmToolsConfig) {
+            mllmToolsConfig.classList.toggle("hidden", !isChecked);
+        }
     }
 
     handleFillerWordsEnableChange() {
@@ -2178,13 +2624,27 @@ window.UI = class UI {
         const fillerWordsConfig = document.getElementById("fillerWordsConfig");
         if (!fillerWordsEnable || !fillerWordsConfig) return;
         fillerWordsConfig.classList.toggle("hidden", !fillerWordsEnable.checked);
+        this.handleFillerWordsContentModeChange();
     }
 
-    addMcpServerField() {
-        const container = document.getElementById("mcp-servers-container");
+    handleFillerWordsContentModeChange() {
+        const mode = document.getElementById("fillerWordsContentMode");
+        const generatedConfig = document.getElementById("fillerWordsGeneratedConfig");
+        if (!generatedConfig) return;
+        const showGenerated = !!(mode && mode.value === "generated");
+        generatedConfig.classList.toggle("hidden", !showGenerated);
+    }
+
+    _mcpStoreForId(id) {
+        return id && id.startsWith("mllm-mcp-server-") ? this.mllmMcpServers : this.mcpServers;
+    }
+
+    addMcpServerField(kind = "llm") {
+        const isMllm = kind === "mllm";
+        const container = document.getElementById(isMllm ? "mllm-mcp-servers-container" : "mcp-servers-container");
         if (!container) return;
-        
-        const serverId = "mcp-server-" + Object.keys(this.mcpServers).length;
+        const store = isMllm ? this.mllmMcpServers : this.mcpServers;
+        const serverId = (isMllm ? "mllm-mcp-server-" : "mcp-server-") + Object.keys(store).length;
         
         const div = document.createElement("div");
         div.classList.add("bg-gray-800", "p-3", "rounded", "space-y-2");
@@ -2252,7 +2712,7 @@ window.UI = class UI {
         removeBtn.addEventListener('click', () => this.removeMcpServer(serverId));
         
         container.appendChild(div);
-        this.mcpServers[serverId] = {
+        store[serverId] = {
             name: "",
             endpoint: "",
             transport: "streamable_http",
@@ -2264,40 +2724,41 @@ window.UI = class UI {
         
         // Initialize tooltips for the new server configuration
         if (window.attachTooltipListenersToDrawer) {
-            window.attachTooltipListenersToDrawer('llmDrawer');
+            window.attachTooltipListenersToDrawer(isMllm ? 'mllmDrawer' : 'llmDrawer');
         }
     }
 
     updateMcpServer(id, input, fieldType) {
-        if (!this.mcpServers[id]) return;
+        const store = this._mcpStoreForId(id);
+        if (!store[id]) return;
         
         if (fieldType === "name") {
-            this.mcpServers[id].name = input.value.trim();
+            store[id].name = input.value.trim();
         } else if (fieldType === "endpoint") {
-            this.mcpServers[id].endpoint = input.value.trim();
+            store[id].endpoint = input.value.trim();
         } else if (fieldType === "transport") {
-            this.mcpServers[id].transport = input.value;
+            store[id].transport = input.value;
         } else if (fieldType === "isToolCallAvailable") {
-            this.mcpServers[id].is_tool_call_available = input.value === "true";
+            store[id].is_tool_call_available = input.value === "true";
         } else if (fieldType === "allowedTools") {
             const value = input.value.trim();
             if (value === "") {
-                this.mcpServers[id].allowed_tools = ["*"];
+                store[id].allowed_tools = ["*"];
             } else {
-                this.mcpServers[id].allowed_tools = value.split(",").map(v => v.trim()).filter(v => v !== "");
+                store[id].allowed_tools = value.split(",").map(v => v.trim()).filter(v => v !== "");
             }
         } else if (fieldType === "timeoutMs") {
             const val = input.value.trim();
-            this.mcpServers[id].timeout_ms = val === "" ? null : parseInt(input.value, 10);
+            store[id].timeout_ms = val === "" ? null : parseInt(input.value, 10);
         } else if (fieldType === "headers") {
             const val = input.value.trim();
             if (val === "") {
-                this.mcpServers[id].headers = null;
+                store[id].headers = null;
             } else {
                 try {
-                    this.mcpServers[id].headers = JSON.parse(val);
+                    store[id].headers = JSON.parse(val);
                 } catch (e) {
-                    this.mcpServers[id].headers = null;
+                    store[id].headers = null;
                 }
             }
         }
@@ -2308,7 +2769,7 @@ window.UI = class UI {
         if (element) {
             element.remove();
         }
-        delete this.mcpServers[id];
+        delete this._mcpStoreForId(id)[id];
     }
 
     async createAgent() {
@@ -2342,6 +2803,7 @@ window.UI = class UI {
 
             const { customerId, customerSecret } = Utils.getStoredCredentials();
             const data = await this.agoraAPI.createAgent(customerId, customerSecret, agentConfig);
+            this.updateBaseUrlIndicator();
             
             if (output) {
                 output.textContent = JSON.stringify(data, null, 2);
@@ -2555,16 +3017,19 @@ window.UI = class UI {
 
     setCurrentTimeForToTime() {
         const toTimeInput = document.getElementById("agentListFilterToTime");
-        if (toTimeInput && !toTimeInput.value) {
-            // Format current time as datetime-local (YYYY-MM-DDTHH:mm)
-            const now = new Date();
-            const year = now.getFullYear();
-            const month = String(now.getMonth() + 1).padStart(2, '0');
-            const day = String(now.getDate()).padStart(2, '0');
-            const hours = String(now.getHours()).padStart(2, '0');
-            const minutes = String(now.getMinutes()).padStart(2, '0');
-            toTimeInput.value = `${year}-${month}-${day}T${hours}:${minutes}`;
-        }
+        // Values the browser restores across reloads are stale, so only keep a value the user typed
+        if (!toTimeInput || toTimeInput.dataset.userEdited === "true") return;
+
+        // Round up to the next minute so the window still covers agents started seconds ago
+        const now = new Date();
+        now.setSeconds(0, 0);
+        now.setMinutes(now.getMinutes() + 1);
+        const year = now.getFullYear();
+        const month = String(now.getMonth() + 1).padStart(2, '0');
+        const day = String(now.getDate()).padStart(2, '0');
+        const hours = String(now.getHours()).padStart(2, '0');
+        const minutes = String(now.getMinutes()).padStart(2, '0');
+        toTimeInput.value = `${year}-${month}-${day}T${hours}:${minutes}`;
     }
 
     toggleAgentListFilters() {
@@ -2580,6 +3045,21 @@ window.UI = class UI {
             } else {
                 filtersDiv.classList.add("hidden");
                 toggleText.textContent = "Show Advanced Filters";
+            }
+        }
+    }
+
+    toggleConversationTurnsOptions() {
+        const optionsDiv = document.getElementById("conversationTurnsOptions");
+        const toggleText = document.getElementById("toggleConversationTurnsOptionsText");
+        if (optionsDiv && toggleText) {
+            const isHidden = optionsDiv.classList.contains("hidden");
+            if (isHidden) {
+                optionsDiv.classList.remove("hidden");
+                toggleText.textContent = "Hide Conversation Turn Options";
+            } else {
+                optionsDiv.classList.add("hidden");
+                toggleText.textContent = "Show Conversation Turn Options";
             }
         }
     }
@@ -2822,6 +3302,11 @@ window.UI = class UI {
                     this.handleEnableToolsChange();
                 }
                 this.handleFillerWordsEnableChange();
+            }, 100);
+        }
+        if (drawerId === 'mllmDrawer') {
+            setTimeout(() => {
+                this.handleEnableMllmToolsChange();
             }, 100);
         }
         // Find the button that triggered this drawer

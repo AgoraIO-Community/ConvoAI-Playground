@@ -1,9 +1,19 @@
 // API Module for Agora Conversational AI
 window.AgoraAPI = class AgoraAPI {
+    static PRODUCTION_BASE_URL = 'https://api.agora.io/api/conversational-ai-agent/v2';
+    // Early-access preview host (GPT-Live, Gemini TTS, etc.) — not api.agora.io.
+    static PREVIEW_BASE_URL = 'https://partner.ai.agora.io/preview/api/conversational-ai-agent/v2';
+    /** @deprecated use PREVIEW_BASE_URL */
+    static GPT_LIVE_PREVIEW_BASE_URL = 'https://partner.ai.agora.io/preview/api/conversational-ai-agent/v2';
+
     constructor(appId) {
         this.appId = appId;
         // Get base URL from localStorage or use default
-        this.baseUrl = localStorage.getItem('agoraBaseUrl') || 'https://api.agora.io/api/conversational-ai-agent/v2';
+        this.baseUrl = localStorage.getItem('agoraBaseUrl') || AgoraAPI.PRODUCTION_BASE_URL;
+        // Sticky preview feature after createAgent so leave/update/query stay on preview.
+        // Values: 'live-models' | 'gemini-live' | null
+        this.previewFeatureSticky = null;
+        this.gptLiveAgent = false; // legacy alias for previewFeatureSticky === 'live-models'
     }
 
     // Method to update base URL
@@ -19,26 +29,156 @@ window.AgoraAPI = class AgoraAPI {
 
     // Method to reset to default base URL
     resetBaseUrl() {
-        const defaultUrl = 'https://api.agora.io/api/conversational-ai-agent/v2';
+        const defaultUrl = AgoraAPI.PRODUCTION_BASE_URL;
         this.baseUrl = defaultUrl;
         localStorage.removeItem('agoraBaseUrl');
         return defaultUrl;
     }
 
-    getAuthHeaders(customerId, customerSecret) {
+    _isGptLiveVendor(vendor) {
+        return vendor === 'openai_gpt_live' || vendor === 'openai-gpt-live';
+    }
+
+    _isGptLiveSession() {
+        return this._activePreviewFeature() === 'live-models';
+    }
+
+    _detectPreviewFeatureFromUi() {
+        const enableMllm = document.getElementById('enableMllm');
+        const mllmVendor = document.getElementById('mllmVendor');
+        if (enableMllm && enableMllm.checked && mllmVendor && this._isGptLiveVendor(mllmVendor.value)) {
+            return 'live-models';
+        }
+        const ttsVendor = document.getElementById('ttsVendor');
+        if (ttsVendor && ttsVendor.value === 'gemini') {
+            return 'gemini-live';
+        }
+        return null;
+    }
+
+    _previewFeatureFromConfig(agentConfig) {
+        const mllmVendor = agentConfig && agentConfig.properties && agentConfig.properties.mllm
+            ? agentConfig.properties.mllm.vendor
+            : '';
+        if (this._isGptLiveVendor(mllmVendor)) {
+            return 'live-models';
+        }
+        const ttsVendor = agentConfig && agentConfig.properties && agentConfig.properties.tts
+            ? agentConfig.properties.tts.vendor
+            : '';
+        if (ttsVendor === 'gemini') {
+            return 'gemini-live';
+        }
+        return null;
+    }
+
+    _activePreviewFeature() {
+        return this.previewFeatureSticky || this._detectPreviewFeatureFromUi();
+    }
+
+    _agentRestBaseUrl() {
+        return this._activePreviewFeature() ? AgoraAPI.PREVIEW_BASE_URL : this.baseUrl;
+    }
+
+    getAuthHeaders(customerId, customerSecret, options = {}) {
         if (!customerId || !customerSecret || !this.appId) {
             throw new Error("Missing required credentials");
         }
         const encoded = btoa(`${customerId}:${customerSecret}`);
-        return {
+        const headers = {
             "Content-Type": "application/json",
             "Authorization": `Basic ${encoded}`
         };
+        let feature = options.agoraFeature;
+        if (feature == null && options.liveModels != null) {
+            feature = options.liveModels ? 'live-models' : null;
+        }
+        if (feature == null) {
+            feature = this._activePreviewFeature();
+        }
+        if (feature) {
+            headers["agora-feature"] = feature;
+        }
+        return headers;
+    }
+
+    setPreviewFeature(feature) {
+        this.previewFeatureSticky = feature || null;
+        this.gptLiveAgent = feature === 'live-models';
+        this.liveModelsHeader = feature === 'live-models';
+    }
+
+    setLiveModelsHeader(enabled) {
+        this.setPreviewFeature(enabled ? 'live-models' : null);
+    }
+
+    /**
+     * Format API error payloads (JSON reason/status) for display. Uses Utils when loaded.
+     */
+    _formatConvoAiErrorBody(raw) {
+        const msg = raw == null ? '' : (typeof raw === 'string' ? raw : JSON.stringify(raw));
+        if (typeof window !== 'undefined' && window.Utils && typeof window.Utils.formatConvoAiApiError === 'function') {
+            return window.Utils.formatConvoAiApiError({ message: msg });
+        }
+        return msg;
+    }
+
+    async _readResponseBody(response) {
+        const text = await response.text();
+        if (!text) {
+            return { text: '', json: null };
+        }
+        try {
+            return { text, json: JSON.parse(text) };
+        } catch (_e) {
+            return { text, json: null };
+        }
+    }
+
+    _errorPayloadForFormat(response, json, text) {
+        if (json && typeof json === 'object') {
+            const payload = { ...json };
+            if (!payload.status && response.status) {
+                payload.status = response.status;
+            }
+            return JSON.stringify(payload);
+        }
+        return text || response.statusText || `HTTP ${response.status}`;
+    }
+
+    async _handleResponse(response, operation) {
+        const { text, json } = await this._readResponseBody(response);
+        if (!response.ok) {
+            const raw = this._errorPayloadForFormat(response, json, text);
+            throw new Error(`${operation}: ${this._formatConvoAiErrorBody(raw)}`);
+        }
+        if (json != null) {
+            return json;
+        }
+        if (!text) {
+            return {};
+        }
+        try {
+            return JSON.parse(text);
+        } catch (_e) {
+            throw new Error(`${operation}: Invalid JSON response`);
+        }
+    }
+
+    _wrapRequestError(operation, error) {
+        const message = error && error.message ? error.message : String(error);
+        if (message.startsWith(`${operation}:`)) {
+            return error instanceof Error ? error : new Error(message);
+        }
+        return new Error(`${operation}: ${this._formatConvoAiErrorBody(message)}`);
     }
 
     async createAgent(customerId, customerSecret, agentConfig) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/join`;
+        const previewFeature = this._previewFeatureFromConfig(agentConfig);
+        this.setPreviewFeature(previewFeature);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { agoraFeature: previewFeature });
+        const baseUrl = previewFeature ? AgoraAPI.PREVIEW_BASE_URL : this.baseUrl;
+        const url = `${baseUrl}/projects/${this.appId}/join`;
 
         // If agentConfig.properties.advanced_features.enable_rtm is true and agentConfig.properties.agent_rtm_uid is set,
         // also add agent_rtm_uid to the top-level of the request body (for compatibility)
@@ -48,61 +188,65 @@ window.AgoraAPI = class AgoraAPI {
             body.agent_rtm_uid = agentConfig.properties.agent_rtm_uid;
         }
 
+        const operation = 'Failed to create agent';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers,
                 body: JSON.stringify(body)
             });
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to create agent: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async updateAgent(customerId, customerSecret, agentId, updatePayload) {
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${agentId}/update`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${agentId}/update`;
 
+        const operation = 'Failed to update agent';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers,
                 body: JSON.stringify(updatePayload)
             });
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to update agent: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async stopAgent(customerId, customerSecret, agentId) {
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${agentId}/leave`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${agentId}/leave`;
 
+        const operation = 'Failed to stop agent';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers
             });
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to stop agent: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async queryAgent(customerId, customerSecret, agentId) {
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${agentId}`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${agentId}`;
 
+        const operation = 'Failed to query agent';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to query agent: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
@@ -118,52 +262,126 @@ window.AgoraAPI = class AgoraAPI {
         if (params.limit) queryParams.append('limit', params.limit);
         if (params.cursor) queryParams.append('cursor', params.cursor);
         
-        const url = `${this.baseUrl}/projects/${this.appId}/agents${queryParams.toString() ? '?' + queryParams.toString() : ''}`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents${queryParams.toString() ? '?' + queryParams.toString() : ''}`;
 
+        const operation = 'Failed to list agents';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to list agents: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async getAgentHistory(customerId, customerSecret, agentId) {
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${agentId}/history`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${agentId}/history`;
 
+        const operation = 'Failed to get agent history';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to get agent history: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
-    async getConversationTurns(customerId, customerSecret, agentId) {
+    async getConversationTurns(customerId, customerSecret, agentId, params = {}) {
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${agentId}/turns`;
+        const queryParams = new URLSearchParams();
+        if (params.page_index !== undefined && params.page_index !== null) {
+            queryParams.append('page_index', params.page_index);
+        }
+        if (params.page_size !== undefined && params.page_size !== null) {
+            queryParams.append('page_size', Math.min(50, Math.max(1, params.page_size)));
+        }
+        const qs = queryParams.toString();
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${agentId}/turns${qs ? `?${qs}` : ''}`;
 
+        const operation = 'Failed to query conversation turns';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to query conversation turns: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
+    }
+
+    /**
+     * Fetch all conversation turn pages. Merges turns[] across pages.
+     */
+    async getAllConversationTurns(customerId, customerSecret, agentId, params = {}) {
+        const pageSize = Math.min(50, Math.max(1, params.page_size || 50));
+        let pageIndex = 1;
+        let mergedTurns = [];
+        let lastPage = null;
+
+        while (true) {
+            const page = await this.getConversationTurns(customerId, customerSecret, agentId, {
+                page_index: pageIndex,
+                page_size: pageSize
+            });
+            lastPage = page;
+            if (Array.isArray(page.turns)) {
+                mergedTurns = mergedTurns.concat(page.turns);
+            }
+            if (!page.pagination || page.pagination.is_last_page) {
+                break;
+            }
+            pageIndex += 1;
+            if (page.pagination.total_pages && pageIndex > page.pagination.total_pages) {
+                break;
+            }
+        }
+
+        return {
+            ...(lastPage || {}),
+            turns: mergedTurns,
+            _fetch_all_pages: true,
+            _pages_fetched: pageIndex
+        };
     }
 
     async sendCustomInstruction(customerId, customerSecret, agentId, instruction, options = {}) {
+        if (window.subtitleManager && window.subtitleManager.isEnabled && window.ConversationalAIAPI) {
+            try {
+                const conversationalAI = window.ConversationalAIAPI.getInstance();
+                if (conversationalAI && conversationalAI.isReady() && typeof conversationalAI.think === 'function') {
+                    const agoraRtcUidElement = document.getElementById('agoraRtcUid');
+                    const agentRtcUid = agoraRtcUidElement ? agoraRtcUidElement.value.trim() : null;
+                    if (agentRtcUid) {
+                        await conversationalAI.think(agentRtcUid, {
+                            text: instruction,
+                            onListeningAction: options.on_listening_action,
+                            onThinkingAction: options.on_thinking_action,
+                            onSpeakingAction: options.on_speaking_action,
+                            interruptable: options.interruptable,
+                            metadata: options.metadata
+                        });
+                        return {
+                            success: true,
+                            method: 'conversational-ai-toolkit',
+                            agent_id: agentId,
+                            agent_rtc_uid: agentRtcUid,
+                            timestamp: Date.now()
+                        };
+                    }
+                }
+            } catch (toolkitError) {
+                console.warn('Conversational AI toolkit think failed, falling back to REST API:', toolkitError);
+            }
+        }
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${encodeURIComponent(agentId)}/think`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${encodeURIComponent(agentId)}/think`;
         const body = {
             text: instruction,
             ...(options.on_listening_action ? { on_listening_action: options.on_listening_action } : {}),
@@ -172,39 +390,59 @@ window.AgoraAPI = class AgoraAPI {
             ...(typeof options.interruptable === 'boolean' ? { interruptable: options.interruptable } : {}),
             ...(options.metadata && typeof options.metadata === 'object' ? { metadata: options.metadata } : {})
         };
+        const operation = 'Failed to send custom instruction';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers,
                 body: JSON.stringify(body)
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to send custom instruction: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async broadcastMessage(customerId, customerSecret, agentId, text, priority, interruptable) {
+        if (window.subtitleManager && window.subtitleManager.isEnabled && window.ConversationalAIAPI) {
+            try {
+                const conversationalAI = window.ConversationalAIAPI.getInstance();
+                if (conversationalAI && conversationalAI.isReady() && typeof conversationalAI.speak === 'function') {
+                    const agoraRtcUidElement = document.getElementById('agoraRtcUid');
+                    const agentRtcUid = agoraRtcUidElement ? agoraRtcUidElement.value.trim() : null;
+                    if (agentRtcUid) {
+                        const toolkitPriority = String(priority || 'INTERRUPT').toLowerCase();
+                        await conversationalAI.speak(agentRtcUid, {
+                            text,
+                            priority: toolkitPriority === 'interrupt' ? 'interrupted' : toolkitPriority,
+                            interruptable
+                        });
+                        return {
+                            success: true,
+                            method: 'conversational-ai-toolkit',
+                            agent_id: agentId,
+                            agent_rtc_uid: agentRtcUid,
+                            timestamp: Date.now()
+                        };
+                    }
+                }
+            } catch (toolkitError) {
+                console.warn('Conversational AI toolkit speak failed, falling back to REST API:', toolkitError);
+            }
+        }
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${encodeURIComponent(agentId)}/speak`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${encodeURIComponent(agentId)}/speak`;
         const body = { text, priority, interruptable };
+        const operation = 'Failed to broadcast message';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers,
                 body: JSON.stringify(body)
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to broadcast message: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
@@ -237,7 +475,8 @@ window.AgoraAPI = class AgoraAPI {
 
         // Fallback to REST API method
         const headers = this.getAuthHeaders(customerId, customerSecret);
-        const url = `${this.baseUrl}/projects/${this.appId}/agents/${encodeURIComponent(agentId)}/interrupt`;
+        const url = `${this._agentRestBaseUrl()}/projects/${this.appId}/agents/${encodeURIComponent(agentId)}/interrupt`;
+        const operation = 'Failed to interrupt agent';
         try {
             console.log('Using REST API interrupt method');
             const response = await fetch(url, {
@@ -245,79 +484,66 @@ window.AgoraAPI = class AgoraAPI {
                 headers,
                 body: JSON.stringify({})
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            const result = await response.json();
+            const result = await this._handleResponse(response, operation);
             result.method = 'rest-api';
             return result;
         } catch (error) {
-            throw new Error(`Failed to interrupt agent: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     // Outbound Call APIs
     async startOutboundCall(customerId, customerSecret, callConfig) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/projects/${this.appId}/call`;
 
+        const operation = 'Failed to start outbound call';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers,
                 body: JSON.stringify(callConfig)
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to start outbound call: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async getOutboundCallStatus(customerId, customerSecret, agentId) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/projects/${this.appId}/calls/${agentId}`;
 
+        const operation = 'Failed to get outbound call status';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to get outbound call status: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async hangUpOutboundCall(customerId, customerSecret, agentId) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/projects/${this.appId}/calls/${agentId}/hangup`;
 
+        const operation = 'Failed to hang up outbound call';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to hang up outbound call: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async getCallRecords(customerId, customerSecret, params = {}) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const queryParams = new URLSearchParams();
         if (params.number) queryParams.append('number', params.number);
         if (params.from_time) queryParams.append('from_time', params.from_time);
@@ -328,123 +554,102 @@ window.AgoraAPI = class AgoraAPI {
         
         const url = `${this.baseUrl}/projects/${this.appId}/call${queryParams.toString() ? '?' + queryParams.toString() : ''}`;
 
+        const operation = 'Failed to get call records';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to get call records: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     // Phone Number Management APIs
     async listPhoneNumbers(customerId, customerSecret) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/phone-numbers`;
 
+        const operation = 'Failed to list phone numbers';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to list phone numbers: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async importPhoneNumber(customerId, customerSecret, importConfig) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/phone-numbers`;
 
+        const operation = 'Failed to import phone number';
         try {
             const response = await fetch(url, {
                 method: "POST",
                 headers,
                 body: JSON.stringify(importConfig)
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to import phone number: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async getPhoneNumberInfo(customerId, customerSecret, phoneNumber) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/phone-numbers/${encodeURIComponent(phoneNumber)}`;
 
+        const operation = 'Failed to get phone number info';
         try {
             const response = await fetch(url, {
                 method: "GET",
                 headers
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to get phone number info: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async updatePhoneNumber(customerId, customerSecret, phoneNumber, updateConfig) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/phone-numbers/${encodeURIComponent(phoneNumber)}`;
 
+        const operation = 'Failed to update phone number';
         try {
             const response = await fetch(url, {
                 method: "PATCH",
                 headers,
                 body: JSON.stringify(updateConfig)
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
-            }
-            return await response.json();
+            return await this._handleResponse(response, operation);
         } catch (error) {
-            throw new Error(`Failed to update phone number: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 
     async deletePhoneNumber(customerId, customerSecret, phoneNumber) {
-        const headers = this.getAuthHeaders(customerId, customerSecret);
+        const headers = this.getAuthHeaders(customerId, customerSecret, { liveModels: false });
         const url = `${this.baseUrl}/phone-numbers/${encodeURIComponent(phoneNumber)}`;
 
+        const operation = 'Failed to delete phone number';
         try {
             const response = await fetch(url, {
                 method: "DELETE",
                 headers
             });
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(errorText || response.statusText);
+            const result = await this._handleResponse(response, operation);
+            if (response.status === 204 || !result || Object.keys(result).length === 0) {
+                return { success: true, message: "Phone number deleted successfully" };
             }
-            // Handle empty response (204 No Content) or response with no body
-            const contentType = response.headers.get("content-type");
-            if (contentType && contentType.includes("application/json")) {
-                const text = await response.text();
-                return text ? JSON.parse(text) : { success: true };
-            }
-            // Return success object for empty responses
-            return { success: true, message: "Phone number deleted successfully" };
+            return result;
         } catch (error) {
-            throw new Error(`Failed to delete phone number: ${error.message}`);
+            throw this._wrapRequestError(operation, error);
         }
     }
 } 
